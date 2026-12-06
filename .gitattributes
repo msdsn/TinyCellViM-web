@@ -1,0 +1,4 @@
+# weights, example images and the compiled engine: not for diffs or language statistics
+models/*.js -diff linguist-generated
+examples/*.js -diff linguist-generated
+*.min.js -diff linguist-generated

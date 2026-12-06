@@ -1,0 +1,1345 @@
+<!doctype html>
+<!--
+  TinyCellViM in the browser: choose an image of a slide region or a whole slide, see the nuclei.
+
+  One page, no server: open this file in the browser (a double click). The image is read, tiled and analysed in this
+  browser, on the GPU of this computer (WebGPU), with the compiled engine tcv_engine.global.min.js. Two things to find:
+  nuclei in H&E, positive and negative nuclei in IHC. There is one model: IHC uses the H&E model, on the image redrawn
+  as H&E, and calls a nucleus positive by how brown it is against the unstained nuclei of the same image. The weights
+  are the file models/he.js next to this file (written by python -m web.web_assets models of the TinyCellViM repository).
+
+  An image is a PNG or JPEG. A whole slide is an Aperio SVS or another TIFF in tiles whose tiles are JPEG (not JPEG
+  2000); it is read from the disk piece by piece, its tissue is found as in the paper (a pale slide: from the colour of
+  its glass), and what is in view is drawn.
+
+  The folder can also be put on any static file server (python3 -m http.server 8000, in this folder).
+
+  Query, for scripted use: task=he|ihc, mag=40|20, img=<address of an image of the same site, from a server>.
+-->
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TinyCellViM</title>
+<link rel="icon" href="data:,">
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f5f5f7; --panel: #ffffff; --ink: #17171c; --muted: #6a6a76; --line: #e2e2e9;
+    --accent: #5546e0; --accent-ink: #ffffff; --accent-soft: #ecebfd; --stage: #121217; --bad: #c62839;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0d0d11; --panel: #17171d; --ink: #f1f1f4; --muted: #9797a3; --line: #2a2a34;
+      --accent: #8b7dff; --accent-ink: #0d0d11; --accent-soft: #23213d; --stage: #060608; --bad: #ff6b7a;
+    }
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    font: 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color: var(--ink); background: var(--bg);
+    display: flex; flex-direction: column; height: 100dvh; overflow: hidden;
+  }
+  button { font: inherit; color: inherit; cursor: pointer; border: 0; background: none; }
+  button:focus-visible, a:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+
+  header { display: flex; align-items: center; gap: 16px; padding: 10px 18px; flex-wrap: wrap; }
+  .brand { font-weight: 700; font-size: 17px; letter-spacing: -0.01em; display: flex; align-items: center; gap: 9px; }
+  .brand i { width: 14px; height: 14px; border-radius: 50%; background: var(--accent); box-shadow: 9px 5px 0 -3px var(--accent); margin-right: 5px; }
+  .seg { display: inline-flex; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 3px; gap: 2px; }
+  .seg button { padding: 8px 16px; border-radius: 9px; color: var(--muted); font-weight: 600; white-space: nowrap; }
+  .seg button[aria-pressed="true"] { background: var(--accent); color: var(--accent-ink); }
+  .seg.small button { padding: 7px 14px; font-size: 15px; border-radius: 8px; }
+  .seg.small { border-radius: 11px; }
+  #tasks { margin: 0 auto; }
+  #tasks button { font-size: 16px; padding: 10px 20px; }
+  #another { padding: 9px 16px; border-radius: 10px; border: 1px solid var(--line); background: var(--panel); font-weight: 600; }
+  .side { min-width: 150px; display: flex; justify-content: flex-end; align-items: center; gap: 14px; }
+  .note { color: var(--muted); font-size: 14px; white-space: nowrap; }
+  .narrow { display: none; }
+
+  main { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow-y: auto; }
+
+  #start { margin: auto; padding: 16px 20px 6vh; width: min(1020px, 100%); text-align: center; }
+  .hero { width: min(680px, 100%); margin: 0 auto; }
+  #start h1 { font-size: clamp(24px, 4.2vw, 36px); line-height: 1.15; letter-spacing: -0.02em; margin: 0 0 26px; text-wrap: balance; }
+  #pick {
+    width: 100%; min-height: 210px; border-radius: 28px; background: var(--accent); color: var(--accent-ink);
+    font-size: clamp(24px, 4vw, 32px); font-weight: 700; letter-spacing: -0.01em;
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px;
+    box-shadow: 0 18px 44px -18px var(--accent); transition: transform .12s ease;
+  }
+  #pick:hover { transform: translateY(-2px); }
+  #pick:active { transform: translateY(1px); }
+  #pick small { font-size: 15px; font-weight: 500; opacity: .85; }
+  #pick svg { width: 46px; height: 46px; }
+  .row { margin-top: 18px; display: flex; align-items: center; justify-content: center; gap: 10px; color: var(--muted); flex-wrap: wrap; }
+  #start p { color: var(--muted); margin: 16px auto 0; max-width: 560px; }
+  #slides { margin-top: 44px; text-align: left; }
+  #slides h2 { font-size: 20px; letter-spacing: -0.01em; margin: 0; }
+  #slides p { margin: 4px 0 14px; max-width: none; }
+  #cards { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; }
+  .card { display: flex; flex-direction: column; background: var(--panel); border: 1px solid var(--line); border-radius: 14px; overflow: hidden; color: inherit; text-decoration: none; position: relative; transition: transform .12s ease, border-color .12s ease; }
+  .card:hover { transform: translateY(-2px); border-color: var(--accent); }
+  .card img { width: 100%; aspect-ratio: 16 / 10; object-fit: contain; background: #fff; display: block; }
+  .card i { position: absolute; left: 8px; top: 8px; font-style: normal; font-size: 12px; font-weight: 650; padding: 3px 8px; border-radius: 999px; background: var(--accent); color: var(--accent-ink); }
+  .card b { padding: 10px 12px 0; font-weight: 650; }
+  .card span { padding: 2px 12px 11px; color: var(--muted); font-size: 13px; }
+  #example { color: var(--accent); font-weight: 600; text-decoration: none; }
+  #example:hover { text-decoration: underline; }
+  #nogpu { color: var(--bad); font-weight: 600; }
+
+  #result { flex: 1; min-height: 0; display: flex; flex-direction: column; padding: 0 18px 10px; }
+  .headline { flex: none; display: flex; align-items: flex-end; gap: 10px 20px; flex-wrap: wrap; padding: 2px 2px 12px; min-height: 78px; }
+  .count { flex: 1 1 260px; min-width: 0; display: flex; align-items: baseline; gap: 6px 12px; flex-wrap: wrap; }
+  .tools { display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
+  #big { font-size: clamp(44px, 7vw, 64px); font-weight: 750; line-height: 1; letter-spacing: -0.03em; font-variant-numeric: tabular-nums; }
+  #unit { font-size: clamp(20px, 3vw, 28px); font-weight: 650; letter-spacing: -0.01em; }
+  #sub { color: var(--muted); font-size: 18px; display: flex; gap: 16px; align-items: center; flex-wrap: wrap; margin-left: 6px; font-variant-numeric: tabular-nums; }
+  #sub b { color: var(--ink); font-weight: 650; }
+  .dot { display: inline-block; width: 13px; height: 13px; border-radius: 50%; margin-right: 6px; vertical-align: -1px; }
+  #sub.bad { color: var(--bad); font-weight: 600; }
+
+  #stage { position: relative; flex: 1; min-height: 240px; background: var(--stage); border-radius: 16px; overflow: hidden; }
+  #view { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none; cursor: grab; display: block; }
+  #view:active { cursor: grabbing; }
+  #bar { position: absolute; left: 0; top: 0; height: 5px; width: 0; background: var(--accent); transition: width .15s linear; }
+  .tools .seg button { min-width: 44px; }
+  #zin, #zout { font-size: 21px; line-height: 21px; padding-top: 5px; padding-bottom: 7px; }
+  #hint {
+    position: absolute; right: 12px; top: 12px; padding: 6px 13px; border-radius: 999px; font-size: 15px; font-weight: 600;
+    background: var(--panel); border: 1px solid var(--line); color: var(--muted); box-shadow: 0 6px 20px -8px rgba(0, 0, 0, .5);
+  }
+  #busy {
+    position: absolute; left: 50%; bottom: 18px; transform: translateX(-50%); padding: 9px 16px; border-radius: 999px;
+    background: var(--panel); border: 1px solid var(--line); font-weight: 600; box-shadow: 0 6px 20px -8px rgba(0, 0, 0, .5); white-space: nowrap;
+  }
+  footer { flex: none; display: flex; gap: 12px; align-items: center; justify-content: space-between; color: var(--muted); font-size: 15px; padding: 9px 2px 0; flex-wrap: wrap; }
+
+  body.drag::after {
+    content: "Drop the image"; position: fixed; inset: 10px; border: 3px dashed var(--accent); border-radius: 22px; z-index: 10;
+    display: grid; place-items: center; font-size: 30px; font-weight: 700; color: var(--accent); background: color-mix(in srgb, var(--bg) 82%, transparent);
+  }
+  @media (max-width: 1000px) { .wide { display: none; } .narrow { display: inline; } }
+  @media (max-width: 640px) {
+    header { padding: 8px 10px; gap: 8px; }
+    .side { min-width: 0; }
+    #tasks { order: 3; width: 100%; }
+    #tasks button { flex: 1; padding: 9px 6px; font-size: 14px; }
+    #result { padding: 0 10px 8px; }
+    #cards { grid-template-columns: repeat(2, 1fr); }
+  }
+  @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+</style>
+
+<header>
+  <div class="brand"><i></i>TinyCellViM</div>
+  <div class="seg" id="tasks" role="group" aria-label="What to find"></div>
+  <div class="side"><span class="note wide">For research use only</span><button id="another" hidden>Another image</button></div>
+</header>
+
+<main>
+  <section id="start">
+    <div class="hero">
+      <h1 id="title"></h1>
+      <button id="pick">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 16V4"/><path d="m7 9 5-5 5 5"/><path d="M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/></svg>
+        Choose an image or a slide
+        <small>or drop it anywhere on this page</small>
+      </button>
+      <div class="row">
+        <span>Scanned at</span>
+        <span class="seg small" data-mag role="group" aria-label="Magnification of the image"><button data-m="40">40x</button><button data-m="20">20x</button></span>
+        <a id="example" href="#" hidden>Try an example image</a>
+      </div>
+      <p id="privacy">A PNG or JPEG of a region, or a whole slide (SVS or TIFF, stored as JPEG). Everything runs in this browser, on the GPU of this computer: nothing is uploaded.</p>
+      <p id="nogpu" hidden></p>
+    </div>
+    <div id="slides" hidden>
+      <h2>Public slides to try</h2>
+      <p>A click downloads the slide from the Genomic Data Commons of the NCI (0.2 to 0.9 GB each). Then drop the file on this page.</p>
+      <div id="cards"></div>
+    </div>
+  </section>
+
+  <section id="result" hidden>
+    <div class="headline">
+      <div class="count" aria-live="polite"><span id="big"></span><span id="unit"></span><span id="sub"></span></div>
+      <div class="tools">
+        <span class="seg small" data-mag role="group" aria-label="Magnification the image was scanned at"><button data-m="40">40x</button><button data-m="20">20x</button></span>
+        <span class="seg small" id="modes" role="group" aria-label="What is drawn on the image"></span>
+        <span class="seg small" role="group" aria-label="Zoom"><button id="zout" aria-label="Zoom out">−</button><button id="zin" aria-label="Zoom in">+</button><button id="zfit">Fit</button></span>
+      </div>
+    </div>
+    <div id="stage">
+      <canvas id="view"></canvas>
+      <div id="bar" hidden></div>
+      <div id="hint" hidden>Zoom in to see the masks</div>
+      <div id="busy" hidden></div>
+    </div>
+    <footer><span id="foot"></span><span class="note narrow">For research use only</span></footer>
+  </section>
+</main>
+<input type="file" id="file" accept="image/*,.svs,.tif,.tiff" hidden>
+
+<script src="tcv_engine.global.min.js"></script>
+<script type="module">
+const { initGPU, createTCVHover } = globalThis.TCV;
+
+// ---- the two things the page can find. The model is trained at 40x (about 0.25 µm per pixel); a 20x image is
+// enlarged twice before it is analysed. post (foreground, marker, smallest area) comes with the weights, as chosen on
+// the validation data.
+// IHC (dab: true) has no model of its own. The stains of an H-DAB image are separated (Ruifrok and Johnston) and the
+// image is redrawn as H&E, hematoxylin as it is and eosin in the place of DAB; the H&E model finds the nuclei in that;
+// and a nucleus is positive if it is browner than the unstained nuclei of the same image (dabCalibrate). The engine
+// does the redrawing on the GPU.
+const TASKS = {
+  he: { tab: 'H&E nuclei', title: 'Find the nuclei in an H&E image', model: 'models/he', stride: 192, example: 'examples/he',
+    modes: { points: 'Points', masks: 'Masks', off: 'Off' },
+    classes: [{ one: 'nucleus', many: 'nuclei', rgb: [0, 230, 118] }] },
+  ihc: { tab: 'IHC positive / negative', title: 'Count the positive and negative nuclei in an IHC image', model: 'models/he', dab: true, stride: 192,
+    modes: { points: 'Points', masks: 'Masks', off: 'Off' },
+    classes: [{ one: 'positive', many: 'positive', rgb: [255, 45, 85] }, { one: 'negative', many: 'negative', rgb: [20, 140, 255] }] },
+};
+// Public slides for the cards of the first screen, the two kinds in turn: what to find in it, a title,
+// the start of its file name (a file with this name is analysed for that, unless something else was chosen), size and
+// case, where it is downloaded, its small picture. All are Aperio SVS at 40x whose tiles are JPEG, open access at the
+// Genomic Data Commons of the NCI (TCGA and CGCI projects); the pictures are made with: python -m web.web_assets thumb (TinyCellViM repository)
+const SLIDES = [
+  { task: 'he', title: 'Breast cancer', file: 'TCGA-GM-A2DO-01Z-00-DX1', about: '674 MB · TCGA-GM-A2DO',
+    url: 'https://api.gdc.cancer.gov/data/76d7e670-26f0-4e30-97a9-09d219e90dca', thumb: 'examples/slides/tcga-gm-a2do.jpg' },
+  { task: 'ihc', title: 'Ki-67, Burkitt lymphoma', file: 'BLGSP-71-06-00251-01-Ki67', about: '503 MB · BLGSP-71-06-00251-01',
+    url: 'https://api.gdc.cancer.gov/data/ba9f0ea4-d804-489d-9f70-24851c191a79', thumb: 'examples/slides/blgsp-00251-ki67.jpg' },
+  { task: 'he', title: 'Lung cancer', file: 'TCGA-64-5781-01Z-00-DX1', about: '399 MB · TCGA-64-5781',
+    url: 'https://api.gdc.cancer.gov/data/f0a493a6-0a97-4d2e-a02c-ae472f3f9ffc', thumb: 'examples/slides/tcga-64-5781.jpg' },
+  { task: 'ihc', title: 'Ki-67, large B-cell lymphoma', file: 'HTMCP-01-06-00485-01-Ki67', about: '893 MB · HTMCP-01-06-00485-01',
+    url: 'https://api.gdc.cancer.gov/data/e22f8017-3658-45a7-9319-d8be75683198', thumb: 'examples/slides/htmcp-00485-ki67.jpg' },
+  { task: 'he', title: 'Liver cancer', file: 'TCGA-DD-AADU-01Z-00-DX1', about: '425 MB · TCGA-DD-AADU',
+    url: 'https://api.gdc.cancer.gov/data/5de4bb26-54cd-47cc-88e9-0c42b752a6ac', thumb: 'examples/slides/tcga-dd-aadu.jpg' },
+  { task: 'ihc', title: 'BCL6, Burkitt lymphoma', file: 'BLGSP-71-06-00251-01-BCL6', about: '698 MB · BLGSP-71-06-00251-01',
+    url: 'https://api.gdc.cancer.gov/data/27c0cce3-7331-4f47-adea-d7650b4fed6b', thumb: 'examples/slides/blgsp-00251-bcl6.jpg' },
+  { task: 'he', title: 'Kidney cancer', file: 'TCGA-KN-8432-01Z-00-DX1', about: '324 MB · TCGA-KN-8432',
+    url: 'https://api.gdc.cancer.gov/data/3f9fe2fb-ef3b-43c9-a78b-1dcf3e734800', thumb: 'examples/slides/tcga-kn-8432.jpg' },
+  { task: 'ihc', title: 'MUM1, large B-cell lymphoma', file: 'HTMCP-01-06-00485-01-MUM1', about: '805 MB · HTMCP-01-06-00485-01',
+    url: 'https://api.gdc.cancer.gov/data/ba34ecd8-987c-48a3-866c-af69ef89714a', thumb: 'examples/slides/htmcp-00485-mum1.jpg' },
+];
+const N = 256 * 256, BATCH = 16;
+const SLIDE_STRIDE = 224;                    // a whole slide: tiles 224 px apart
+const BLOCK = 512, MASK_K = 0.12;            // masks are kept per nucleus and drawn in blocks of 512 px, when a pixel of the image is at least MASK_K on the screen
+const MASK_FILL = 0.4;                       // how strongly a mask is filled with the colour of its class: 0 is the outline alone, 1 hides the tissue
+const PALE_SLIDE = 20;                      // a slide whose threshold of Otsu on the saturation is under this is pale: its tissue is found from the glass (tissueOf)
+
+const Q = new URLSearchParams(location.search);
+const $ = (id) => document.getElementById(id);
+const fmt = (n) => n.toLocaleString('en-US');
+const clock = (sec) => (sec < 99.5 ? (sec < 9.95 ? sec.toFixed(1) : String(Math.round(sec))) + ' s' : Math.floor(Math.round(sec) / 60) + ':' + String(Math.round(sec) % 60).padStart(2, '0') + ' min');
+const grow = (a, n) => { if (n <= a.length) return a; const b = new a.constructor(Math.max(n, a.length * 2)); b.set(a); return b; };
+const S = {
+  task: TASKS[Q.get('task')] ? Q.get('task') : 'he', mag: Q.get('mag') === '20' ? 20 : 40, mode: 'points',
+  src: null, name: '', run: 0, res: null, fitted: true, fitK: 1, chosen: !!TASKS[Q.get('task')],
+};
+const view = { k: 1, x: 0, y: 0 };          // screen (CSS px) = image px * k + (x, y)
+
+// ---- the files next to the page (weights, example images) are scripts that hand their content to TCV_FILE: a page
+// that is opened straight from the disk may load scripts, but may not read files. From a server the script is fetched
+// first, to show how far it is.
+const arrived = {};
+window.TCV_FILE = (path, content) => { arrived[path] = content; };
+async function file(path, progress) {
+  let src = path + '.js', made = null;
+  if (progress && location.protocol !== 'file:') {
+    const r = await fetch(src);
+    if (!r.ok) throw new Error(src);
+    const total = r.headers.get('content-encoding') ? 0 : +r.headers.get('content-length');
+    const reader = r.body.getReader(), parts = [];
+    for (let got = 0; ;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      parts.push(value);
+      got += value.length;
+      progress(total ? Math.round(100 * got / total) + '%' : Math.round(got / 1e6) + ' MB');
+    }
+    src = made = URL.createObjectURL(new Blob(parts, { type: 'text/javascript' }));
+  }
+  try {
+    await new Promise((ok, no) => {
+      const el = document.createElement('script');
+      el.onload = () => { el.remove(); ok(); };
+      el.onerror = () => { el.remove(); no(new Error(path + '.js')); };
+      el.src = src;
+      document.head.append(el);
+    });
+  } finally { if (made) URL.revokeObjectURL(made); }
+  const content = arrived[path];
+  delete arrived[path];
+  if (!content) throw new Error(path + '.js');
+  return content;
+}
+function bytesOf(base64) {
+  if (Uint8Array.fromBase64) return Uint8Array.fromBase64(base64);
+  const t = atob(base64), u = new Uint8Array(t.length);
+  for (let i = 0; i < t.length; i++) u[i] = t.charCodeAt(i);
+  return u;
+}
+
+// ---- GPU and models (made on first use, kept)
+let gpuP = null;
+const models = {};
+function getGPU() {
+  if (!gpuP) gpuP = initGPU().catch((e) => { gpuP = null; throw e; });
+  return gpuP;
+}
+function getModel(path, progress) {
+  if (!models[path]) {
+    models[path] = (async () => {
+      const gpu = await getGPU();
+      progress('Loading the model…');
+      const f = await file(path, (p) => progress(`Loading the model… ${p}`))
+        .catch(() => { throw new Error(`The model file ${path}.js is missing: it belongs next to this page`); });
+      const manifest = f.manifest, bytes = bytesOf(f.weights);
+      if (bytes.length !== manifest.floats * 4) throw new Error(`The weights in ${path}.js are incomplete`);
+      progress('Preparing the GPU…');
+      const m = await createTCVHover(gpu, { batch: BATCH, manifest, blob: new Float32Array(bytes.buffer, bytes.byteOffset, manifest.floats) });
+      return { m, cfg: manifest.config, gpu };
+    })().catch((e) => { delete models[path]; throw e; });
+  }
+  return models[path];
+}
+
+// ---- what is analysed: an image file (one bitmap) or a whole slide (a pyramid of tiles in a TIFF). Both give
+//   W, H                              its size
+//   tile(c, x, y, w, h, dw, dh)       the part x, y, w, h drawn into the canvas context c at 0, 0, dw, dh (awaited)
+//   touch(x, y, w, h)                 this part will be asked for soon
+//   paint(c, view, dpr, box, again)   what is in view, drawn in image coordinates; again() when more of it has arrived
+async function openImage(blob) {
+  const bm = await createImageBitmap(blob, { colorSpaceConversion: 'none' });
+  return { kind: 'image', W: bm.width, H: bm.height, mpp: 0, touch() {},
+    tile(c, x, y, w, h, dw, dh) { c.drawImage(bm, x, y, w, h, 0, 0, dw, dh); },
+    paint(c) { c.drawImage(bm, 0, 0); } };
+}
+
+// A slide: Aperio SVS or another tiled TIFF (classic or BigTIFF) whose tiles are JPEG. Only the parts of the file that
+// are needed are read (File.slice): the directories, then tiles. A tile is a JPEG without its tables; the tables of
+// the level are put in front of it, and for tiles that hold RGB (not YCbCr) the Adobe marker that says so.
+const TIFF_SIZE = { 1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 6: 1, 7: 1, 8: 2, 9: 4, 10: 8, 11: 4, 12: 8, 13: 4, 16: 8, 17: 8, 18: 8 };
+const ADOBE_RGB = new Uint8Array([0xff, 0xee, 0, 14, 0x41, 0x64, 0x6f, 0x62, 0x65, 0, 100, 0, 0, 0, 0, 0]);
+async function openSlide(f) {
+  const bytes = async (at, n) => new Uint8Array(await f.slice(at, at + n).arrayBuffer());
+  const dv = (b) => new DataView(b.buffer, b.byteOffset, b.byteLength);
+  const head = await bytes(0, 16), le = head[0] === 0x49, hv = dv(head);
+  const u16 = (v, o) => v.getUint16(o, le), u32 = (v, o) => v.getUint32(o, le), u64 = (v, o) => Number(v.getBigUint64(o, le));
+  const big = u16(hv, 2) === 43, ptr = big ? u64 : u32, PW = big ? 8 : 4;
+  if (!((le || head[0] === 0x4d) && head[0] === head[1] && (big || u16(hv, 2) === 42))) throw new Error('This file is not a TIFF or SVS slide.');
+  async function value(t) {
+    const size = (TIFF_SIZE[t.type] || 1) * t.count, b = size <= PW ? t.inl : await bytes(ptr(dv(t.inl), 0), size), v = dv(b);
+    if (t.type === 2) return new TextDecoder().decode(b.subarray(0, size)).replace(/\0+$/, '');
+    if (t.type === 1 || t.type === 7) return b.subarray(0, size);
+    const out = new Float64Array(t.count);
+    for (let i = 0; i < t.count; i++) out[i] = t.type === 3 ? u16(v, 2 * i) : t.type === 4 ? u32(v, 4 * i) : t.type === 5 ? u32(v, 8 * i) / (u32(v, 8 * i + 4) || 1) : t.type >= 16 ? u64(v, 8 * i) : 0;
+    return out;
+  }
+  const pages = [];
+  for (let at = ptr(hv, big ? 8 : 4); at && pages.length < 64;) {
+    const nb = big ? 8 : 2, es = big ? 20 : 12, n = big ? u64(dv(await bytes(at, 8)), 0) : u16(dv(await bytes(at, 2)), 0);
+    const body = await bytes(at + nb, n * es + PW), bv = dv(body), tags = {};
+    for (let i = 0; i < n; i++) {
+      const o = i * es;
+      tags[u16(bv, o)] = { type: u16(bv, o + 2), count: big ? u64(bv, o + 4) : u32(bv, o + 4), inl: body.subarray(o + es - PW, o + es) };
+    }
+    pages.push(tags);
+    at = ptr(bv, n * es);
+  }
+  const one = async (tags, id, d) => (tags[id] ? (await value(tags[id]))[0] : d);
+  let all = [];
+  for (const tags of pages) {
+    if (!tags[322] || !tags[324]) continue;                 // not in tiles: the thumbnail, the label
+    all.push({ tags, w: await one(tags, 256, 0), h: await one(tags, 257, 0), tw: await one(tags, 322, 0), th: await one(tags, 323, 0),
+      comp: await one(tags, 259, 1), rgb: (await one(tags, 262, 2)) === 2 });
+  }
+  if (!all.length) throw Object.assign(new Error('This TIFF is not a slide in tiles.'), { plain: true });
+  all.sort((a, b) => b.w - a.w);
+  const L0 = all[0];
+  if ([33003, 33004, 33005, 34712].includes(L0.comp)) throw new Error('This slide is stored as JPEG 2000, which a browser cannot read. Use a slide that is stored as JPEG.');
+  if (L0.comp !== 7) throw new Error(`This slide is stored in a way this page cannot read (TIFF compression ${L0.comp}). Use a slide that is stored as JPEG.`);
+  const levels = all.filter((L) => L.comp === 7 && Math.abs(L.w / L.h - L0.w / L0.h) < 0.02 * L0.w / L0.h);
+  for (const L of levels) {
+    L.offsets = await value(L.tags[324]); L.counts = await value(L.tags[325]);
+    L.tables = L.tags[347] ? await value(L.tags[347]) : null;
+    if (L.tables && L.tables[L.tables.length - 2] === 0xff && L.tables[L.tables.length - 1] === 0xd9) L.tables = L.tables.subarray(2, L.tables.length - 2); else if (L.tables) L.tables = L.tables.subarray(2);
+    L.nx = Math.ceil(L.w / L.tw); L.ny = Math.ceil(L.h / L.th); L.d = L0.w / L.w;
+  }
+  const about = L0.tags[270] ? String(await value(L0.tags[270])) : '';
+  let mpp = +((/MPP\s*=\s*([\d.]+)/.exec(about) || [])[1] || 0);
+  if (!mpp && L0.tags[282]) {                               // resolution of the TIFF: pixels per inch or per centimetre
+    const res = await one(L0.tags, 282, 0), unit = await one(L0.tags, 296, 2);
+    if (res > 1) mpp = (unit === 3 ? 10000 : 25400) / res;
+  }
+  if (!(mpp > 0.05 && mpp < 5)) mpp = 0;
+
+  async function decode(L, tx, ty) {
+    const i = ty * L.nx + tx, n = L.counts[i];
+    if (!n) return null;
+    const b = await bytes(L.offsets[i], n), parts = [b.subarray(0, 2)];
+    if (L.rgb) parts.push(ADOBE_RGB);
+    if (L.tables) parts.push(L.tables);
+    parts.push(b.subarray(2));
+    return createImageBitmap(new Blob(parts, { type: 'image/jpeg' }), { colorSpaceConversion: 'none' });
+  }
+  function cache(cap) {                                     // tiles that were asked for last; one in use (lock) is not closed
+    const m = new Map();
+    return (L, tx, ty, make = true) => {
+      const key = L.d + '/' + tx + '/' + ty;
+      let e = m.get(key);
+      if (e) { m.delete(key); m.set(key, e); return e; }
+      if (!make) return null;
+      e = { bm: undefined, lock: 0, fresh: true };
+      e.p = decode(L, tx, ty).then((bm) => { e.bm = bm; if (e.gone && !e.lock && bm) bm.close(); }, () => { e.bm = null; });
+      m.set(key, e);
+      if (m.size > cap) {
+        const [k0, e0] = m.entries().next().value;
+        m.delete(k0);
+        e0.gone = true;
+        if (!e0.lock && e0.bm) e0.bm.close();
+      }
+      return e;
+    };
+  }
+  const forWork = cache(384), forView = cache(512);
+  const span = (L, x, y, w, h, each) => {
+    for (let ty = Math.max(0, Math.floor(y / L.th)); ty < L.ny && ty * L.th < y + h; ty++) for (let tx = Math.max(0, Math.floor(x / L.tw)); tx < L.nx && tx * L.tw < x + w; tx++) each(tx, ty);
+  };
+
+  // the whole slide small (its lowest level, at most 4096 px), shown under the tiles and used to find the tissue
+  const low = levels[levels.length - 1], lf = Math.min(1, 4096 / Math.max(low.w, low.h));
+  let ov = null;
+  if (low.nx * low.ny <= 4096) {
+    ov = document.createElement('canvas');
+    ov.width = Math.max(1, Math.round(low.w * lf)); ov.height = Math.max(1, Math.round(low.h * lf));
+    const oc = ov.getContext('2d');
+    oc.fillStyle = '#fff'; oc.fillRect(0, 0, ov.width, ov.height);
+    oc.imageSmoothingQuality = 'high';
+    for (let ty = 0; ty < low.ny; ty++) {
+      const row = await Promise.all(Array.from({ length: low.nx }, (_, tx) => decode(low, tx, ty).catch(() => null)));
+      row.forEach((bm, tx) => {
+        if (!bm) return;
+        const cw = Math.min(low.tw, low.w - tx * low.tw), ch = Math.min(low.th, low.h - ty * low.th);
+        oc.drawImage(bm, 0, 0, cw, ch, tx * low.tw * lf, ty * low.th * lf, cw * lf, ch * lf);
+        bm.close();
+      });
+    }
+  }
+  return {
+    kind: 'slide', W: L0.w, H: L0.h, mpp, about, bytes: f.size, overview: ov,
+    touch(x, y, w, h) { span(L0, x, y, w, h, (tx, ty) => forWork(L0, tx, ty)); },
+    async tile(c, x, y, w, h, dw, dh) {
+      const es = [], fx = dw / w, fy = dh / h;
+      span(L0, x, y, w, h, (tx, ty) => { const e = forWork(L0, tx, ty); e.lock++; es.push([e, tx, ty]); });
+      await Promise.all(es.map((q) => q[0].p));
+      for (const [e, tx, ty] of es) {
+        if (e.bm) {
+          const X0 = Math.max(x, tx * L0.tw), X1 = Math.min(x + w, (tx + 1) * L0.tw, L0.w), Y0 = Math.max(y, ty * L0.th), Y1 = Math.min(y + h, (ty + 1) * L0.th, L0.h);
+          if (X1 > X0 && Y1 > Y0) c.drawImage(e.bm, X0 - tx * L0.tw, Y0 - ty * L0.th, X1 - X0, Y1 - Y0, (X0 - x) * fx, (Y0 - y) * fy, (X1 - X0) * fx, (Y1 - Y0) * fy);
+        }
+        if (!--e.lock && e.gone && e.bm) e.bm.close();
+      }
+    },
+    paint(c, v, dpr, box, again) {
+      c.imageSmoothingEnabled = true;
+      if (ov) c.drawImage(ov, 0, 0, L0.w, L0.h);
+      const want = 2 / (v.k * dpr);                         // image px per screen px, a level may be shown up to twice its size
+      let L = levels[0];
+      for (const q of levels) if (q.d <= want) L = q;
+      this.missing = 0;                                     // tiles of the view that have not arrived yet
+      if (L === low && lf === 1 && ov) return;
+      const px = L.d, x0 = -v.x / v.k / px, y0 = -v.y / v.k / px;
+      let asked = 0;
+      span(L, x0, y0, box.width / v.k / px, box.height / v.k / px, (tx, ty) => {
+        const e = forView(L, tx, ty, asked < 24);
+        if (!e) { this.missing++; return; }
+        if (e.fresh) { e.fresh = false; asked++; e.p.then(again); }
+        if (e.gone) return;
+        if (!e.bm) { if (e.bm === undefined) this.missing++; return; }
+        const cw = Math.min(L.tw, L.w - tx * L.tw), ch = Math.min(L.th, L.h - ty * L.th);
+        c.drawImage(e.bm, 0, 0, cw, ch, tx * L.tw * px, ty * L.th * px, cw * px, ch * px);
+      });
+    },
+  };
+}
+
+// Tissue of a slide, as the whole-slide pipeline of the paper finds it (speed/bench_native.py of the TinyCellViM repository): the
+// slide at 1/32, the saturation of its pixels, the threshold of Otsu, closed and opened with the 5 px disc of OpenCV.
+// A tile has tissue if more than 5% of its middle (as wide as the tiles are apart) is tissue.
+// A pale slide is one whose threshold of Otsu is under 20. The paper's pipeline then takes 20, which a pale stain does
+// not reach, so that most of its tissue is left out. Here the glass is measured instead: its colour is that of the most
+// common brightness, a pixel counts by how much darker than the glass its darkest channel is, and the threshold is
+// the foot of the peak of the glass (the triangle rule); a long thin strip of it along an edge of the slide (the shadow
+// of the edge, the rim of the cover glass) is taken out. Slides with a threshold of 20 or more are not touched by this.
+function tissueOf(src) {
+  const mw = Math.max(1, Math.floor(src.W / 32)), mh = Math.max(1, Math.floor(src.H / 32)), n = mw * mh;
+  const c = document.createElement('canvas');
+  c.width = mw; c.height = mh;
+  const cc = c.getContext('2d', { willReadFrequently: true });
+  cc.imageSmoothingQuality = 'high';
+  cc.drawImage(src.overview, 0, 0, mw, mh);
+  const d = cc.getImageData(0, 0, mw, mh).data, sat = new Uint8Array(n), hist = new Float64Array(256);
+  for (let i = 0; i < n; i++) {
+    const r = d[4 * i], g = d[4 * i + 1], b = d[4 * i + 2], mx = Math.max(r, g, b), mn = Math.min(r, g, b);
+    hist[sat[i] = mx ? Math.round(255 * (mx - mn) / mx) : 0]++;
+  }
+  let sum = 0, wB = 0, sB = 0, best = -1, thr = 0;
+  for (let t = 0; t < 256; t++) sum += t * hist[t];
+  for (let t = 0; t < 256; t++) {
+    wB += hist[t]; sB += t * hist[t];
+    const wF = n - wB;
+    if (!wB || !wF) continue;
+    const v = wB * wF * (sB / wB - (sum - sB) / wF) ** 2;
+    if (v > best) { best = v; thr = t; }
+  }
+  let m = new Uint8Array(n), pale = false;
+  if (thr < PALE_SLIDE) {
+    const grey = new Uint8Array(n), gh = new Float64Array(256);
+    for (let i = 0; i < n; i++) gh[grey[i] = Math.round((d[4 * i] + d[4 * i + 1] + d[4 * i + 2]) / 3)]++;
+    let mode = 128, most = -1;                               // the most common brightness of the bright half, over 5 values
+    for (let v = 128; v < 256; v++) {
+      let q = 0;
+      for (let k = -2; k <= 2; k++) q += gh[v + k] || 0;
+      if (q > most) { most = q; mode = v; }
+    }
+    if (most > 0.01 * n) {
+      const ch = [new Float64Array(256), new Float64Array(256), new Float64Array(256)];
+      let cnt = 0;
+      for (let i = 0; i < n; i++) if (Math.abs(grey[i] - mode) <= 2) { cnt++; for (let c = 0; c < 3; c++) ch[c][d[4 * i + c]]++; }
+      const glass = ch.map((h) => { let q = 0, v = 0; while (v < 255 && (q += h[v]) < cnt / 2) v++; return v; });   // its median colour
+      const dark = new Uint8Array(n), dh = new Float64Array(256);
+      for (let i = 0; i < n; i++) dh[dark[i] = Math.max(0, glass[0] - d[4 * i], glass[1] - d[4 * i + 1], glass[2] - d[4 * i + 2])]++;
+      let peak = 0, end = 0;
+      for (let v = 0; v < 256; v++) { if (dh[v] > dh[peak]) peak = v; if (dh[v]) end = v; }
+      let foot = peak, far = -1;                             // the value farthest from the line from the peak to the end
+      for (let v = peak; v <= end; v++) {
+        const q = Math.abs((dh[end] - dh[peak]) * (v - peak) - (end - peak) * (dh[v] - dh[peak]));
+        if (q > far) { far = q; foot = v; }
+      }
+      for (let i = 0; i < n; i++) m[i] = dark[i] > foot ? 1 : 0;
+      pale = true;
+    }
+  }
+  if (!pale) { thr = Math.max(thr, PALE_SLIDE); for (let i = 0; i < n; i++) m[i] = sat[i] > thr ? 1 : 0; }
+  const morph = (a, on) => {                                // dilate (on = 1) or erode (on = 0) with rows of 1, 5, 5, 5, 1 pixels
+    const row = new Uint8Array(n), out = new Uint8Array(n), off = 1 - on;
+    for (let y = 0, i = 0; y < mh; y++) {
+      for (let x = 0; x < mw; x++, i++) {
+        let hit = false;
+        for (let k = -2; k <= 2 && !hit; k++) hit = x + k >= 0 && x + k < mw && a[i + k] === on;
+        row[i] = hit ? on : off;
+      }
+    }
+    for (let y = 0, i = 0; y < mh; y++) {
+      for (let x = 0; x < mw; x++, i++) {
+        out[i] = row[i] === on || (y > 0 && row[i - mw] === on) || (y < mh - 1 && row[i + mw] === on) || (y > 1 && a[i - 2 * mw] === on) || (y < mh - 2 && a[i + 2 * mw] === on) ? on : off;
+      }
+    }
+    return out;
+  };
+  m = morph(morph(m, 1), 0);
+  m = morph(morph(m, 0), 1);
+  if (pale) {                                               // a thin strip along an edge of the slide is the shadow of that edge, not tissue
+    const q = new Int32Array(n), seen = new Uint8Array(n), EDGE = 8, LONG = 0.3, THIN = 0.03;
+    for (let s = 0; s < n; s++) {
+      if (!m[s] || seen[s]) continue;
+      let head = 0, tail = 0, x0 = mw, x1 = -1, y0 = mh, y1 = -1;
+      q[tail++] = s; seen[s] = 1;
+      while (head < tail) {                                  // one connected part of the tissue (8 neighbours), its pixels in q
+        const p = q[head++], x = p % mw, y = (p - x) / mw;
+        if (x < x0) x0 = x;
+        if (x > x1) x1 = x;
+        if (y < y0) y0 = y;
+        if (y > y1) y1 = y;
+        for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+          const xx = x + dx, yy = y + dy, r = yy * mw + xx;
+          if (xx >= 0 && yy >= 0 && xx < mw && yy < mh && m[r] && !seen[r]) { seen[r] = 1; q[tail++] = r; }
+        }
+      }
+      const w = x1 - x0 + 1, h = y1 - y0 + 1;                // long (a third of the slide) and thin (3% of it on average), within EDGE of the edge
+      if (((y0 < EDGE || y1 >= mh - EDGE) && w >= LONG * mw && tail / w <= THIN * mh) || ((x0 < EDGE || x1 >= mw - EDGE) && h >= LONG * mh && tail / h <= THIN * mw)) {
+        for (let i = 0; i < tail; i++) m[q[i]] = 0;
+      }
+    }
+  }
+  const sx = src.W / mw, sy = src.H / mh;
+  return (x, y, w, h) => {                                  // is more than 5% of this part of the slide tissue?
+    const x0 = Math.max(0, Math.floor(x / sx)), x1 = Math.min(mw, Math.ceil((x + w) / sx)), y0 = Math.max(0, Math.floor(y / sy)), y1 = Math.min(mh, Math.ceil((y + h) / sy));
+    let on = 0;
+    for (let yy = y0; yy < y1; yy++) for (let xx = x0; xx < x1; xx++) on += m[yy * mw + xx];
+    return x1 > x0 && y1 > y0 && on > 0.05 * (x1 - x0) * (y1 - y0);
+  };
+}
+
+// ---- IHC by DAB
+// Two things of the image before it is read. strength: how strongly it is redrawn as H&E, from its mean brightness.
+// glass: the colour of the empty glass, against which the stain is measured: the mean colour of the pixels at the most
+// common bright value, if that is 200 at least and nearly grey (white if the image shows no glass). Both over every k-th pixel of every k-th row (k so that about
+// 1024 are taken along the longer side); of a slide, over its small overview.
+async function stainOf(src) {
+  let sum = 0, n = 0, all = 0;
+  const cnt = new Float64Array(256), col = [new Float64Array(256), new Float64Array(256), new Float64Array(256)];
+  const add = (d, w, h, x0, y0, k) => {
+    for (let y = (k - y0 % k) % k; y < h; y += k) for (let x = (k - x0 % k) % k, i = (y * w + x) * 4; x < w; x += k, i += 4 * k) {
+      const g = (d[i] + d[i + 1] + d[i + 2]) / 3, v = Math.round(g);
+      if (g > 20 && g < 235) { sum += g; n++; }
+      cnt[v]++; col[0][v] += d[i]; col[1][v] += d[i + 1]; col[2][v] += d[i + 2]; all++;
+    }
+  };
+  const c = document.createElement('canvas'), cc = c.getContext('2d', { willReadFrequently: true });
+  if (src.kind === 'slide') {
+    if (!src.overview) return { strength: 1, glass: [255, 255, 255] };
+    const f = Math.min(1, 1024 / Math.max(src.overview.width, src.overview.height));
+    c.width = Math.max(1, Math.round(src.overview.width * f)); c.height = Math.max(1, Math.round(src.overview.height * f));
+    cc.imageSmoothingQuality = 'high';
+    cc.drawImage(src.overview, 0, 0, c.width, c.height);
+    add(cc.getImageData(0, 0, c.width, c.height).data, c.width, c.height, 0, 0, 1);
+  } else {
+    const k = Math.ceil(Math.max(src.W, src.H) / 1024);
+    c.width = c.height = 1024;
+    cc.imageSmoothingEnabled = false;
+    for (let y = 0; y < src.H; y += 1024) for (let x = 0; x < src.W; x += 1024) {
+      const w = Math.min(1024, src.W - x), h = Math.min(1024, src.H - y);
+      await src.tile(cc, x, y, w, h, w, h);
+      add(cc.getImageData(0, 0, w, h).data, w, h, x, y, k);
+    }
+  }
+  let mode = 128, most = -1;
+  for (let v = 128; v < 256; v++) {
+    let q = 0;
+    for (let k = -2; k <= 2; k++) q += cnt[v + k] || 0;
+    if (q > most) { most = q; mode = v; }
+  }
+  let glass = [255, 255, 255];
+  if (most > 0.01 * all && mode >= 200) {
+    const g = [0, 1, 2].map((j) => { let q = 0; for (let k = -2; k <= 2; k++) q += col[j][mode + k] || 0; return q / most; });
+    if (Math.max(...g) - Math.min(...g) <= 20) glass = g;         // glass is bright and nearly grey
+  }
+  return { strength: n ? Math.round(Math.max(0.3, Math.min(1.5, 0.5 + (sum / n - 100) * (0.9 / 110))) * 10) / 10 : 1, glass };
+}
+// Which nuclei are positive. Of every nucleus the page keeps its mean optical density in R, G and B against the glass,
+// and that of its surroundings (the pixels of no nucleus in its box widened by DAB_RING px, inside its tile): six
+// numbers. tot = R + G + B says how dark it is, c = (B - R) / tot how brown: hematoxylin absorbs red more than blue
+// (c < 0), DAB blue more than red. No colour of a stain is fixed: the image gives its own measure (dabCalibrate).
+// The colour of its unstained nuclei is taken for up to 8 groups of darkness of equal size (200 nuclei at least each),
+// since a scanner may show dark hematoxylin in another colour than pale: in each group the highest peak of c below
+// -0.03 that holds 3% of the group and, from the palest group on, is not browner than that of the group before by
+// more than DAB_RISE (stained nuclei are the darker ones: where most of a group is stained, its highest peak is
+// theirs); between the groups a straight line (dabBlue). sc: how much the unstained nuclei vary (1.4826 x the median
+// distance from their colour of those bluer than it).
+// The stain of a nucleus beyond hematoxylin, in optical density, is e = (B - R) - blue tot; the same of its
+// surroundings is taken off (a nucleus next to a brown one is not brown for that), unless the nucleus is too dark to
+// compare (tot >= DAB_BLACK): d. Among the unstained nuclei (c within 2 sc of their colour) d has a middle and varies
+// by sd (from the half below the middle).
+// Positive: clearly browner than the unstained nuclei that are as dark (e > DAB_KC sc tot), with stain of its own
+// well beyond what they show (d > T = max(DAB_MIN, middle + DAB_KE sd)). An image with fewer than 50 nuclei, or
+// without a blue peak, is read with DAB_STD. While the image is read the nuclei found so far give the measure, and
+// all are called again.
+const DAB_KC = 3, DAB_KE = 10, DAB_MIN = 0.045, DAB_BLACK = 1.8, DAB_RING = 6, DAB_RISE = 0.03;
+const DAB_STD = { t: [0], cH: [-0.15], sc: 0.02, mid: 0, sd: 0.008, T: 0.08, measured: false };
+const OD = Float32Array.from({ length: 256 }, (_, v) => -Math.log10(Math.max(v, 1) / 255));
+const median = (a) => { a.sort(); const n = a.length; return n ? (n % 2 ? a[n >> 1] : (a[n / 2 - 1] + a[n / 2]) / 2) : 0; };
+function dabBlue(cal, tot) {                  // c of an unstained nucleus as dark as tot
+  const t = cal.t, h = cal.cH, n = t.length;
+  if (tot <= t[0]) return h[0];
+  if (tot >= t[n - 1]) return h[n - 1];
+  let i = 1;
+  while (t[i] < tot) i++;
+  return h[i - 1] + (h[i] - h[i - 1]) * (tot - t[i - 1]) / (t[i] - t[i - 1]);
+}
+const dabE = (od, o, cal, tot) => od[o + 2] - od[o] - dabBlue(cal, tot) * tot;
+function dabD(od, o, cal, tot, e) {
+  if (tot >= DAB_BLACK) return e;
+  const rt = od[o + 3] + od[o + 4] + od[o + 5];
+  return e - Math.max(0, od[o + 5] - od[o + 3] - dabBlue(cal, rt) * rt);
+}
+function dabPositive(od, o, cal) {
+  const tot = od[o] + od[o + 1] + od[o + 2];
+  if (!(tot > 0)) return false;
+  const e = dabE(od, o, cal, tot);
+  return e > DAB_KC * cal.sc * tot && dabD(od, o, cal, tot, e) > cal.T;
+}
+function dabCalibrate(od, n) {
+  const totOf = (i) => od[6 * i] + od[6 * i + 1] + od[6 * i + 2];
+  const cs = new Float64Array(n), th = new Float64Array(600);
+  let used = 0;
+  for (let i = 0; i < n; i++) {
+    const tot = totOf(i);
+    cs[i] = NaN;
+    if (!(tot > 0.06)) continue;
+    cs[i] = (od[6 * i + 2] - od[6 * i]) / tot;
+    th[Math.min(599, Math.floor(tot / 0.01))]++;
+    used++;
+  }
+  if (used < 50) return DAB_STD;
+  const G = Math.min(8, Math.max(1, Math.floor(used / 200))), cut = [];
+  for (let g = 1, b = 0, cum = 0; g < G; g++) { while (cum < g * used / G) cum += th[b++]; cut.push(b * 0.01); }
+  const BIN = 0.004, NB = 500, LO = -1, H = Array.from({ length: G }, () => new Float64Array(NB)), cnt = new Float64Array(G), sumT = new Float64Array(G);
+  for (let i = 0; i < n; i++) {
+    if (cs[i] !== cs[i]) continue;
+    const tot = totOf(i), k = Math.floor((cs[i] - LO) / BIN);
+    let g = 0;
+    for (const q of cut) if (tot >= q) g++;
+    cnt[g]++; sumT[g] += tot;
+    if (k >= 0 && k < NB) H[g][k]++;
+  }
+  const t = [], cH = [];
+  for (let g = 0; g < G; g++) {
+    const m = cnt[g], h = H[g], hs = new Float64Array(NB);
+    if (m < 50) continue;
+    for (let i = 0; i < NB; i++) for (let k = -2; k <= 2; k++) hs[i] += h[i + k] || 0;
+    let best = -1;
+    for (let i = 0; i < NB; i++) {
+      const mid = LO + (i + 0.5) * BIN;
+      if (mid >= -0.03 || (cH.length && mid > cH[cH.length - 1] + DAB_RISE)) break;
+      if (!hs[i]) continue;
+      let top = true, share = 0;
+      for (let k = -8; k <= 8 && top; k++) top = !(hs[i + k] > hs[i]);
+      if (!top) continue;
+      for (let k = -5; k <= 5; k++) share += h[i + k] || 0;
+      if (share >= 0.03 * m && (best < 0 || hs[i] > hs[best])) best = i;
+    }
+    if (best >= 0) { t.push(sumT[g] / m); cH.push(LO + (best + 0.5) * BIN); }
+  }
+  if (!t.length) return DAB_STD;
+  const cal = { t, cH, sc: DAB_STD.sc, mid: 0, sd: DAB_STD.sd, T: 0, measured: true };
+  const rs = new Float64Array(n), left = new Float64Array(used);
+  let m = 0;
+  for (let i = 0; i < n; i++) {
+    const r = rs[i] = cs[i] - dabBlue(cal, totOf(i));           // NaN stays NaN
+    if (r < 0 && r > -0.15) left[m++] = -r;
+  }
+  if (m > 20) cal.sc = Math.min(0.05, Math.max(0.006, 1.4826 * median(left.subarray(0, m))));
+  const blue = new Float64Array(used);
+  m = 0;
+  for (let i = 0; i < n; i++) if (Math.abs(rs[i]) < 2 * cal.sc) { const tot = totOf(i); blue[m++] = dabD(od, 6 * i, cal, tot, dabE(od, 6 * i, cal, tot)); }
+  if (m > 20) cal.mid = median(blue.subarray(0, m));           // sorted now
+  let k = 0;
+  const low = new Float64Array(m);
+  for (let i = 0; i < m; i++) if (blue[i] < cal.mid) low[k++] = cal.mid - blue[i];
+  if (k > 20) cal.sd = 1.4826 * median(low.subarray(0, k));
+  cal.T = Math.max(DAB_MIN, cal.mid + DAB_KE * cal.sd);
+  return cal;
+}
+
+// ---- tiling: tiles of 256 px inside the image, over each other by 64 px (32 px for a whole slide), the last one of a
+// row or column flush with the edge. A nucleus near the edge of a tile is seen by two tiles (four at a corner), and
+// the two do not always agree on it, so every nucleus is counted once like this (doAnalyse):
+//   - a tile counts at once what it sees whole and has nearer to its middle than any other tile (mine);
+//   - what it sees whole but another tile has nearer, and the pieces its edge cuts, wait until the tiles around it
+//     have been read. A whole one is then counted unless a counted nucleus is the same one (they share SAME of the
+//     smaller of the two), so a nucleus that only one of the tiles found is not lost. A piece is dropped if a counted
+//     nucleus is the same one. Pieces that two tiles cut on opposite sides and that are the same nucleus (one larger
+//     than the overlap) are joined and counted once. Of a piece that two tiles cut by the same edge the larger stays.
+//     What is left at the end, pieces no tile saw whole and the tile that sees the place whole found nothing: one that
+//     only touches the edge (its cut is at most NEAR of its width) is a nucleus and is drawn closed; half a shape is not.
+function origins(L, stride) {
+  if (L <= 256) return [0];
+  const o = [];
+  for (let i = 0, n = Math.ceil((L - 256) / stride) + 1; i < n; i++) o.push(Math.min(i * stride, L - 256));
+  return o;
+}
+const SAME = 0.35, NEAR = 0.8;
+function mine(o, i, a, b) {                  // along one axis: of the tiles that see the pixels a..b of tile i whole, is i the one with them nearest its middle?
+  const A = o[i] + a, B = o[i] + b, n = o.length;
+  let best = -1, cost = Infinity;
+  for (let t = Math.max(0, i - 4); t < Math.min(n, i + 5); t++) {
+    if ((t === 0 || o[t] < A) && (t === n - 1 || o[t] + 255 > B) && o[t] <= A && B <= o[t] + 255) {
+      const c = Math.abs(2 * o[t] + 255 - (A + B));
+      if (c < cost) { cost = c; best = t; }
+    }
+  }
+  return best === i;
+}
+function blank(px) {                         // empty glass: nearly no pixel that is dark or coloured
+  let n = 0, all = 0;
+  for (let i = 0; i < px.length; i += 28, all++) {
+    const r = px[i], g = px[i + 1], b = px[i + 2];
+    if (Math.min(r, g, b) < 200 || Math.max(r, g, b) - Math.min(r, g, b) > 30) n++;
+  }
+  return n < 0.005 * all;
+}
+
+// ---- analysis
+let chain = Promise.resolve();
+function analyse() {
+  const run = ++S.run;
+  chain = chain.then(() => doAnalyse(run)).catch((e) => { if (run === S.run) fail(e); });
+}
+function fail(e) {
+  console.error(e);
+  S.res = null;
+  $('big').textContent = ''; $('unit').textContent = '';
+  $('sub').className = 'bad';
+  $('sub').textContent = String((e && e.message) || e);
+  $('busy').hidden = true; $('bar').hidden = true;
+  draw();
+}
+const busy = (text) => { $('busy').hidden = !text; $('busy').textContent = text || ''; };
+
+async function doAnalyse(run) {
+  if (run !== S.run || !S.src) return;
+  const task = S.task, T = TASKS[task], src = S.src, slide = src.kind === 'slide', s = S.mag === 20 ? 2 : 1;
+  const W = Math.round(src.W * s), H = Math.round(src.H * s);          // the image as it is analysed
+  // the result: the nuclei as points (x, y in pixels of the analysed image, class), their shapes (sb, see keepShape),
+  // and for every block of BLOCK px which points and shapes begin in it
+  const res = S.res = { task, s, W, H, n: 0, x: new Float32Array(4096), y: new Float32Array(4096), c: new Uint8Array(4096), counts: T.classes.map(() => 0),
+    od: T.dab ? new Float32Array(6 * 4096) : null, cal: DAB_STD,       // IHC: optical density of every nucleus and of its surroundings; the image's own measure
+    sb: new Uint8Array(1 << 16), sn: 0, blocks: new Map(), tiles: new Map(), done: false };
+  $('bar').style.width = '0'; $('bar').hidden = false;
+  headline(); draw();
+  const { m, cfg, gpu } = await getModel(T.model, (t) => { if (run === S.run) busy(t); });
+  if (run !== S.run) return;
+  const post = cfg.post || [0.5, 0.4, 10];
+  const stride = slide ? SLIDE_STRIDE : T.stride, xs = origins(W, stride), ys = origins(H, stride), nx = xs.length, ny = ys.length;
+  const t0 = performance.now();
+  const stain = T.dab ? await stainOf(src) : null, fakeHE = stain ? stain.strength : 0;      // IHC: the tiles are redrawn as H&E on the GPU, this strongly
+  if (run !== S.run) return;
+  res.strength = fakeHE;
+  const glassOD = stain ? stain.glass.map((v) => -Math.log10(Math.max(v, 1) / 255)) : null;
+  if (stain) res.glass = stain.glass;
+
+  // the tiles to read, in reading order: all of an image, of a slide the ones with tissue
+  let order;
+  if (slide && src.overview) {
+    busy('Finding the tissue…');
+    await new Promise((ok) => setTimeout(ok));
+    const has = tissueOf(src), core = (256 - stride) / 2, list = [];
+    for (let iy = 0; iy < ny; iy++) for (let ix = 0; ix < nx; ix++) if (has((xs[ix] + core) / s, (ys[iy] + core) / s, stride / s, stride / s)) list.push(iy * nx + ix);
+    order = Int32Array.from(list);
+  } else order = Int32Array.from({ length: nx * ny }, (_, i) => i);
+  const total = order.length;
+
+  const work = document.createElement('canvas');
+  work.width = work.height = 256;
+  const wc = work.getContext('2d', { willReadFrequently: true });
+  wc.imageSmoothingQuality = 'high';
+  let cur = 0, seen = 0, ran = 0;
+
+  // The class of a nucleus (1, 2, ...). H&E: every nucleus of the model is 1. IHC: positive, 1, or negative, 2, by its
+  // stain, measured below. (A row of the table: x, y, area, type, box, confidence, p(type 1), p(type 2).)
+  // IHC: the mean optical density (R, G, B, against the glass) of nucleus l of a tile and of its surroundings
+  const measure = (buf, lab, lo, l, x0, y0, x1, y1) => {
+    const X0 = Math.max(0, x0 - DAB_RING), X1 = Math.min(255, x1 + DAB_RING), Y0 = Math.max(0, y0 - DAB_RING), Y1 = Math.min(255, y1 + DAB_RING);
+    let a = 0, s0 = 0, s1 = 0, s2 = 0, n = 0, r0 = 0, r1 = 0, r2 = 0;
+    for (let y = Y0; y <= Y1; y++) for (let x = X0, q = lo + y * 256 + X0; x <= X1; x++, q++) {
+      const v = lab[q], j = q * 3;
+      if (v === l) { s0 += OD[buf[j]]; s1 += OD[buf[j + 1]]; s2 += OD[buf[j + 2]]; a++; }
+      else if (!v) { r0 += OD[buf[j]]; r1 += OD[buf[j + 1]]; r2 += OD[buf[j + 2]]; n++; }
+    }
+    const od = new Float32Array(6);
+    if (a) { od[0] = s0 / a - glassOD[0]; od[1] = s1 / a - glassOD[1]; od[2] = s2 / a - glassOD[2]; }
+    if (n) { od[3] = r0 / n - glassOD[0]; od[4] = r1 / n - glassOD[1]; od[5] = r2 / n - glassOD[2]; }
+    return od;
+  };
+  let calAt = 0;                             // IHC: how many nuclei the measure of the image was last taken from
+  const recall = () => {                     // the image's own measure from the nuclei found so far, and all of them called again
+    res.cal = dabCalibrate(res.od, res.n);
+    res.counts = [0, 0];
+    for (let i = 0; i < res.n; i++) res.counts[(res.c[i] = dabPositive(res.od, 6 * i, res.cal) ? 1 : 2) - 1]++;
+    res.tiles.clear();
+    calAt = res.n;
+  };
+
+  // ---- every nucleus once (the note above origins). G: which counted nucleus holds a pixel, for the last rows of
+  // tiles only (rows of G are used again, advance()), at a reduced size for a very wide image. A nucleus or a piece p:
+  // { tile, place and shape in its tile, class, centre, cut sides }. Per counted nucleus or group of pieces (an id):
+  // its pixels, its tile, cut / dead (bits 1, 2), the cut sides; the pieces of a group in parts.
+  const gq = W <= 16384 ? 1 : W <= 65536 ? 0.5 : 0.25, gw = Math.ceil(W * gq), gr = Math.ceil(1024 * gq), G = new Int32Array(gw * gr);
+  let ids = 1, nArea = new Int32Array(4096), nTile = new Int32Array(4096), nBits = new Uint8Array(4096), nOpen = new Uint8Array(4096);
+  const parts = new Map(), queue = [];
+  let head = 0, gTop = 0, gRow = -1;
+  const opposite = (a, b) => (((a & 5) << 1) & b) | (((a & 10) >> 1) & b);      // cut sides: 1 left, 2 right, 4 top, 8 bottom
+  const cell = (p, xx, yy) => { const gx = p.ox + p.x0 + xx, gy = p.oy + p.y0 + yy; return gx < W && gy < H ? (((gy * gq) | 0) % gr) * gw + ((gx * gq) | 0) : -1; };
+  function look(p) {                         // its pixels, and the counted nucleus, the pieces from the other side and the same piece of another tile that are the same nucleus (0: none)
+    const seenIds = new Map();
+    let a = 0;
+    for (let yy = 0, k = 0; yy < p.h; yy++) {
+      for (let xx = 0; xx < p.w; xx++, k++) {
+        const g = p.m[k] ? cell(p, xx, yy) : -1;
+        if (g < 0) continue;
+        a++;
+        if (G[g]) seenIds.set(G[g], (seenIds.get(G[g]) || 0) + 1);
+      }
+    }
+    let bw = 0, cw = 0, bc = 0, cc = 0, bt = 0, ct = 0;
+    for (const [id, n] of seenIds) {
+      if (!(nBits[id] & 1)) { if (n > cw) { bw = id; cw = n; } }
+      else if (nBits[id] & 2 || nTile[id] === p.t) continue;
+      else if (!p.open || opposite(p.open, nOpen[id])) { if (n > cc) { bc = id; cc = n; } }
+      else if (n > ct) { bt = id; ct = n; }
+    }
+    const same = (id, n) => (n >= SAME * Math.min(a, nArea[id]) ? id : 0);
+    return { a, bw: same(bw, cw), bc: same(bc, cc), bt: same(bt, ct) };
+  }
+  function claim(p, id, over) {              // the pixels of p that nothing counted holds become id's (2 in its shape)
+    for (let yy = 0, k = 0; yy < p.h; yy++) {
+      for (let xx = 0; xx < p.w; xx++, k++) {
+        const g = p.m[k] ? cell(p, xx, yy) : -1;
+        if (g >= 0 && (G[g] === 0 || G[g] === id || (over && nBits[G[g]] & 1))) { G[g] = id; p.m[k] = 2; }      // G[g] === id: a cell of a reduced G holds several pixels
+      }
+    }
+  }
+  function born(p, a, isCut) {
+    if (ids === nArea.length) { nArea = grow(nArea, ids + 1); nTile = grow(nTile, ids + 1); nBits = grow(nBits, ids + 1); nOpen = grow(nOpen, ids + 1); }
+    nArea[ids] = a; nTile[ids] = p.t; nBits[ids] = isCut ? 1 : 0; nOpen[ids] = p.open;
+    if (isCut) parts.set(ids, [p]);
+    return ids++;
+  }
+  function count(p) {
+    const i = res.n++;
+    if (i === res.x.length) { res.x = grow(res.x, i + 1); res.y = grow(res.y, i + 1); res.c = grow(res.c, i + 1); if (res.od) res.od = grow(res.od, 6 * (i + 1)); }
+    res.x[i] = p.gx; res.y[i] = p.gy; res.c[i] = p.c; res.counts[p.c - 1]++;
+    if (res.od) res.od.set(p.od, 6 * i);
+    const b = block(res, p.gx >> 9, p.gy >> 9);
+    if (b.np === b.p.length) b.p = grow(b.p, b.np + 1);
+    b.p[b.np++] = i;
+    return i;
+  }
+  // The shape of a counted nucleus, kept to draw it: open sides, width - 1, height - 1, a spare byte, the number of its
+  // nucleus (whose class gives the colour), x and y in the analysed image (4 bytes each), then row by row the number
+  // of runs and for each run where it begins and its length - 1.
+  // first: null for a whole shape; for a joined piece the first piece of its group: then only what the piece added
+  // is kept, and of a later piece only what lies beyond the tile of the first.
+  function keepShape(p, first, nucleus) {
+    if (!T.modes.masks) return;
+    const sh = p.m, w = p.w, far = first && first !== p;
+    const on = (xx, yy) => {
+      const v = sh[yy * w + xx];
+      if (!v || (first && v !== 2)) return false;
+      if (far) { const ax = p.ox + p.x0 + xx - first.ox, ay = p.oy + p.y0 + yy - first.oy; if (ax >= 0 && ax < 256 && ay >= 0 && ay < 256) return false; }
+      return true;
+    };
+    let x0 = w, x1 = -1, y0 = p.h, y1 = -1;
+    for (let yy = 0; yy < p.h; yy++) for (let xx = 0; xx < w; xx++) if (on(xx, yy)) { if (xx < x0) x0 = xx; if (xx > x1) x1 = xx; if (yy < y0) y0 = yy; if (yy > y1) y1 = yy; }
+    if (x1 < 0) return;
+    const bw = x1 - x0 + 1, bh = y1 - y0 + 1, X = p.ox + p.x0 + x0, Y = p.oy + p.y0 + y0, at = res.sn;
+    res.sb = grow(res.sb, at + 16 + bh * (bw + 2));
+    const sb = res.sb;
+    let o = at;
+    sb[o++] = first ? p.open : 0; sb[o++] = bw - 1; sb[o++] = bh - 1; sb[o++] = 0;
+    for (const v of [nucleus, X, Y]) { sb[o++] = v & 255; sb[o++] = (v >> 8) & 255; sb[o++] = (v >> 16) & 255; sb[o++] = (v >> 24) & 255; }
+    for (let yy = y0; yy <= y1; yy++) {
+      const nAt = o++;
+      let runs = 0;
+      for (let xx = x0; xx <= x1; xx++) {
+        if (!on(xx, yy)) continue;
+        let e = xx;
+        while (e < x1 && on(e + 1, yy)) e++;
+        sb[o++] = xx - x0; sb[o++] = e - xx; runs++;
+        xx = e;
+      }
+      sb[nAt] = runs;
+    }
+    res.sn = o;
+    const b = block(res, X >> 9, Y >> 9);
+    if (b.ns === b.s.length) b.s = grow(b.s, b.ns + 1);
+    b.s[b.ns++] = at;
+    if (res.tiles.size) for (let by = Y >> 9; by <= (Y + bh - 1) >> 9; by++) for (let bx = X >> 9; bx <= (X + bw - 1) >> 9; bx++) for (let l = 0; l < 3; l++) res.tiles.delete(l * 67108864 + by * 8192 + bx);
+  }
+  function whole(p) {                        // a nucleus its tile sees whole: counted unless a counted one is the same nucleus
+    const r = look(p);
+    if (r.bw) return;
+    if (r.bc) nBits[r.bc] |= 2;              // pieces that were waiting for a second tile: this is the nucleus
+    claim(p, born(p, r.a, false), true);
+    keepShape(p, null, count(p));
+  }
+  function part(p) {                         // a piece at the edge of its tile
+    const r = look(p);
+    if (r.bw) return;
+    if (r.bc) { claim(p, r.bc, false); parts.get(r.bc).push(p); nOpen[r.bc] |= p.open; return; }
+    if (!r.bt) { claim(p, born(p, r.a, true), false); return; }
+    if (r.a > nArea[r.bt] && parts.get(r.bt).length < 2) { nBits[r.bt] |= 2; claim(p, born(p, r.a, true), true); }      // the same piece in two tiles: the larger one
+  }
+  function finish(id) {                      // the pieces that are left when nothing can join them any more
+    const ps = parts.get(id);
+    parts.delete(id);
+    if (nBits[id] & 2) return;
+    if (ps.length > 1) { const i = count(ps[0]); for (const p of ps) keepShape(p, ps[0], i); }      // a nucleus larger than the overlap, a part in each of two tiles
+    else if (ps[0].near) keepShape(ps[0], null, count(ps[0]));                                   // one that only touches the edge of its tile
+    else { nBits[id] |= 2; return; }
+    nBits[id] = 0;                           // from now on a counted nucleus like the others
+  }
+  function settle(ti) {                      // what waited for the tiles before tile ti
+    for (; head < queue.length && queue[head].ready < ti; head++) {
+      const p = queue[head];
+      queue[head] = null;
+      if (p.open) part(p); else whole(p);
+    }
+    if (head > 4096) { queue.splice(0, head); head = 0; }
+  }
+  function advance(iy) {                     // a new row of tiles: older rows are settled, and their rows of G are free for the rows to come
+    if (iy === gRow) return;
+    gRow = iy;
+    settle(iy * nx);
+    for (const id of [...parts.keys()]) if (((nTile[id] / nx) | 0) < iy - 3) finish(id);      // no tile to come reaches these
+    for (const keep = iy >= 2 ? Math.floor(ys[iy - 2] * gq) : 0; gTop < keep; gTop++) G.fill(0, (gTop % gr) * gw, (gTop % gr + 1) * gw);
+  }
+
+  function take(r, list, buf) {              // the nuclei of the tiles of one batch (buf: the tiles themselves)
+    const C = r.cols, tab = r.table, lab = r.labels;
+    for (let b = 0; b < list.length; b++) {
+      const ti = list[b], ix = ti % nx, iy = (ti / nx) | 0, ox = xs[ix], oy = ys[iy], n = Math.min(r.count[b], r.maxInst), lo = b * N;
+      advance(iy);
+      settle(ti);
+      for (let j = 0; j < n; j++) {
+        const o = (b * r.maxInst + j) * C;
+        if (!(tab[o + 2] > 0)) continue;
+        const gx = ox + tab[o], gy = oy + tab[o + 1];
+        if (gx >= W || gy >= H) continue;
+        let c = 1;
+        const x0 = tab[o + 4], y0 = tab[o + 5], x1 = tab[o + 6], y1 = tab[o + 7], w = x1 - x0 + 1, h = y1 - y0 + 1, l = j + 1;
+        const od = T.dab ? measure(buf, lab, lo, l, x0, y0, x1, y1) : null;
+        if (od) c = dabPositive(od, 0, res.cal) ? 1 : 2;
+        const sh = new Uint8Array(w * h);
+        for (let yy = 0, k = 0; yy < h; yy++) for (let xx = 0, q = lo + (y0 + yy) * 256 + x0; xx < w; xx++, k++, q++) if (lab[q] === l) sh[k] = 1;
+        const open = (x0 === 0 && ix > 0 ? 1 : 0) | (x1 === 255 && ix < nx - 1 ? 2 : 0) | (y0 === 0 && iy > 0 ? 4 : 0) | (y1 === 255 && iy < ny - 1 ? 8 : 0);
+        let near = 1;                              // does it only touch the edges that cut it?
+        if (open & 3) { let a = 0, e = 0; for (let k = 0; k < w * h; k += w) { a += sh[k]; e += sh[k + w - 1]; } if ((open & 1 && a > NEAR * h) || (open & 2 && e > NEAR * h)) near = 0; }
+        if (open & 12) { let a = 0, e = 0; for (let k = 0; k < w; k++) { a += sh[k]; e += sh[(h - 1) * w + k]; } if ((open & 4 && a > NEAR * w) || (open & 8 && e > NEAR * w)) near = 0; }
+        const p = { t: ti, ready: ti + nx + 1, ox, oy, x0, y0, w, h, m: sh, c, gx, gy, open, near, od };
+        if (open || !mine(xs, ix, x0, x1) || !mine(ys, iy, y0, y1)) queue.push(p); else whole(p);
+      }
+    }
+  }
+
+  // ---- reading and the network at the same time: while the GPU has a batch, the next one is read and cut
+  const bufs = [new Uint8Array(BATCH * N * 3), new Uint8Array(BATCH * N * 3)];
+  async function nextBatch(buf) {
+    const list = [];
+    while (list.length < BATCH && cur < total) {
+      if (slide && list.length % 8 === 0) for (let k = cur; k < Math.min(total, cur + 16); k++) src.touch(xs[order[k] % nx] / s, ys[(order[k] / nx) | 0] / s, 256 / s, 256 / s);
+      const ti = order[cur++], ox = xs[ti % nx], oy = ys[(ti / nx) | 0], w = Math.min(256, W - ox), h = Math.min(256, H - oy);
+      wc.fillStyle = '#fff';
+      wc.fillRect(0, 0, 256, 256);
+      wc.imageSmoothingEnabled = s !== 1;
+      await src.tile(wc, ox / s, oy / s, w / s, h / s, w, h);
+      if (run !== S.run) return null;
+      const px = wc.getImageData(0, 0, 256, 256).data;
+      seen++;
+      if (blank(px)) continue;
+      for (let i = 0, j = list.length * N * 3; i < N * 4; i += 4, j += 3) { buf[j] = px[i]; buf[j + 1] = px[i + 1]; buf[j + 2] = px[i + 2]; }
+      list.push(ti);
+    }
+    return { list, buf, seen };
+  }
+  busy('Analysing…');
+  let next = nextBatch(bufs[0]), flip = 0, shown = 0;
+  for (;;) {
+    const b = await next;
+    if (!b || run !== S.run) return;
+    if (!b.list.length) break;
+    next = nextBatch(bufs[flip ^= 1]);
+    const r = await m.cells(b.buf, b.list.length, { post, labels: true, fakeHE });
+    if (run !== S.run) return;
+    if (r.settled === false) console.warn('The watershed of the engine was stopped before it had settled; the nuclei of these tiles may be slightly off.');
+    take(r, b.list, b.buf);
+    if (T.dab && res.n >= 200 && res.n >= 1.25 * calAt) recall();
+    ran += b.list.length;
+    const now = performance.now(), part01 = b.seen / total, sec = (now - t0) / 1000;
+    if (now - shown > 120 || b.seen === total) {
+      shown = now;
+      $('bar').style.width = (100 * part01).toFixed(1) + '%';
+      busy(`Analysing… ${Math.round(100 * part01)}%` + (sec > 5 && part01 > 0.02 && part01 < 1 ? ` · about ${clock(sec * (1 - part01) / part01)} left` : ''));
+      headline(); draw();
+    }
+  }
+  settle(Infinity);
+  for (const id of [...parts.keys()]) finish(id);
+  if (T.dab) { recall(); res.threshold = res.cal.T; }      // all nuclei are known: the measure of this image, and every nucleus called again
+  res.done = true; res.tiles_run = ran; res.seconds = (performance.now() - t0) / 1000; res.gpu = gpu.name;
+  $('bar').hidden = true;
+  busy('');
+  headline(); draw();
+}
+const block = (res, bx, by) => {
+  const key = by * 8192 + bx;
+  let b = res.blocks.get(key);
+  if (!b) res.blocks.set(key, b = { p: new Int32Array(8), np: 0, s: new Int32Array(8), ns: 0 });
+  return b;
+};
+
+// ---- the one result
+function headline() {
+  const r = S.res, T = TASKS[S.task], sub = $('sub'), src = S.src;
+  sub.className = '';
+  if (!r) return;
+  const [a, b = 0] = r.counts;
+  const dot = (i) => `<span class="dot" style="background: rgb(${T.classes[i].rgb})"></span>`;
+  if (r.task === 'ihc') {
+    const n = a + b;
+    $('big').textContent = n ? (100 * a / n).toFixed(1) + '%' : '–';
+    $('unit').textContent = 'positive';
+    sub.innerHTML = `<span>${dot(0)}<b>${fmt(a)}</b> positive</span><span>${dot(1)}<b>${fmt(b)}</b> negative</span>`;
+  } else {
+    $('big').textContent = fmt(a);
+    $('unit').textContent = a === 1 ? T.classes[0].one : T.classes[0].many;
+    sub.textContent = r.done && !a ? 'None found in this image.' : '';
+  }
+  const px = src ? `${fmt(src.W)} × ${fmt(src.H)} px` + (src.mpp ? ` · ${src.mpp.toFixed(2)} µm/px` : '') : '';
+  $('foot').title = S.name;
+  $('foot').textContent = [S.name.replace(/\.[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}(?=\.\w+$)/i, ''), px, r.done ? `${fmt(r.tiles_run)} ${r.tiles_run === 1 ? 'tile' : 'tiles'} in ${clock(r.seconds)}` : '', r.done ? r.gpu + ' GPU' : ''].filter(Boolean).join(' · ');
+}
+
+// ---- the picture: the image, and over it what is in view of the result. Masks are drawn from the kept shapes in
+// blocks of BLOCK px (at half or a quarter of the size when the image is shown small), each block once; when the
+// image is shown smaller than MASK_K the nuclei are dots.
+const canvas = $('view'), ctx = canvas.getContext('2d');
+let queued = false, dots = null, dotImg = null, maskFill = MASK_FILL;
+function draw() { if (!queued) { queued = true; requestAnimationFrame(() => { queued = false; paint(); }); } }
+const scratch = new Uint8Array(N);
+function maskBlock(r, bx, by, lod) {
+  const size = BLOCK / lod, c = document.createElement('canvas');
+  c.width = c.height = size;
+  const cc = c.getContext('2d'), img = cc.createImageData(size, size), d = img.data, sb = r.sb, rgb = TASKS[r.task].classes.map((q) => q.rgb);
+  const X0 = bx * BLOCK, Y0 = by * BLOCK, inside = Math.round(255 * maskFill);
+  for (let dy = -1; dy <= 0; dy++) {
+    for (let dx = -1; dx <= 0; dx++) {
+      const b = bx + dx >= 0 && by + dy >= 0 ? r.blocks.get((by + dy) * 8192 + bx + dx) : null;
+      if (!b) continue;
+      for (let i = 0; i < b.ns; i++) {
+        let o = b.s[i];
+        const open = sb[o], w = sb[o + 1] + 1, h = sb[o + 2] + 1, i4 = (q) => sb[q] | (sb[q + 1] << 8) | (sb[q + 2] << 16) | (sb[q + 3] << 24);
+        const col = rgb[r.c[i4(o + 4)] - 1], X = i4(o + 8), Y = i4(o + 12);
+        if (X + w <= X0 || Y + h <= Y0 || X >= X0 + BLOCK || Y >= Y0 + BLOCK) continue;
+        o += 16;
+        scratch.fill(0, 0, w * h);
+        for (let yy = 0; yy < h; yy++) for (let n = sb[o++]; n > 0; n--) { const a = sb[o++], e = a + sb[o++]; scratch.fill(1, yy * w + a, yy * w + e + 1); }
+        for (let yy = 0, k = 0; yy < h; yy++) {
+          for (let xx = 0; xx < w; xx++, k++) {
+            const px = X + xx - X0, py = Y + yy - Y0;
+            if (!scratch[k] || px < 0 || py < 0 || px >= BLOCK || py >= BLOCK) continue;
+            const edge = (xx ? !scratch[k - 1] : !(open & 1)) || (xx < w - 1 ? !scratch[k + 1] : !(open & 2)) || (yy ? !scratch[k - w] : !(open & 4)) || (yy < h - 1 ? !scratch[k + w] : !(open & 8));
+            const q = (((py / lod) | 0) * size + ((px / lod) | 0)) * 4;
+            if (d[q + 3] === 255 && !edge) continue;
+            d[q] = col[0]; d[q + 1] = col[1]; d[q + 2] = col[2]; d[q + 3] = edge ? 255 : inside;
+          }
+        }
+      }
+    }
+  }
+  cc.putImageData(img, 0, 0);
+  return c;
+}
+function paint() {
+  const box = $('stage').getBoundingClientRect(), dpr = window.devicePixelRatio || 1;
+  const cw = Math.max(1, Math.round(box.width * dpr)), ch = Math.max(1, Math.round(box.height * dpr));
+  if (canvas.width !== cw || canvas.height !== ch) { canvas.width = cw; canvas.height = ch; }
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, cw, ch);
+  const src = S.src, r = S.res;
+  $('hint').hidden = true;
+  if (!src) return;
+  const k = view.k;
+  ctx.setTransform(dpr * k, 0, 0, dpr * k, dpr * view.x, dpr * view.y);
+  ctx.imageSmoothingEnabled = k * dpr < 3;
+  ctx.imageSmoothingQuality = 'high';
+  src.paint(ctx, view, dpr, box, draw);
+  if (!r || S.mode === 'off') return;
+  const T = TASKS[r.task], ka = k / r.s, w = box.width, h = box.height;      // ka: screen px per px of the analysed image
+  const bx0 = Math.max(0, Math.floor(-view.x / ka / BLOCK)), by0 = Math.max(0, Math.floor(-view.y / ka / BLOCK));
+  const bx1 = Math.min(Math.floor((r.W - 1) / BLOCK), Math.floor((w - view.x) / ka / BLOCK)), by1 = Math.min(Math.floor((r.H - 1) / BLOCK), Math.floor((h - view.y) / ka / BLOCK));
+  if (S.mode === 'masks' && ka >= MASK_K) {
+    const lod = ka * dpr >= 0.5 ? 1 : ka * dpr >= 0.25 ? 2 : 4, li = lod >> 1;
+    ctx.setTransform(dpr * ka, 0, 0, dpr * ka, dpr * view.x, dpr * view.y);
+    ctx.imageSmoothingEnabled = true;                  // outlines without steps when the image is shown larger than it is
+    for (let by = by0; by <= by1; by++) {
+      for (let bx = bx0; bx <= bx1; bx++) {
+        const key = li * 67108864 + by * 8192 + bx;
+        let t = r.tiles.get(key);
+        if (t) r.tiles.delete(key); else t = maskBlock(r, bx, by, lod);
+        r.tiles.set(key, t);
+        ctx.drawImage(t, bx * BLOCK, by * BLOCK, BLOCK, BLOCK);
+      }
+    }
+    for (const key of r.tiles.keys()) { if (r.tiles.size <= 400) break; r.tiles.delete(key); }
+    return;
+  }
+  if (S.mode === 'masks') $('hint').hidden = false;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  let nvis = 0;
+  for (let by = by0; by <= by1; by++) for (let bx = bx0; bx <= bx1; bx++) { const b = r.blocks.get(by * 8192 + bx); if (b) nvis += b.np; }
+  const each = (f) => {
+    for (let by = by0; by <= by1; by++) for (let bx = bx0; bx <= bx1; bx++) {
+      const b = r.blocks.get(by * 8192 + bx);
+      if (b) for (let i = 0; i < b.np; i++) f(r.x[b.p[i]] * ka + view.x, r.y[b.p[i]] * ka + view.y, r.c[b.p[i]]);
+    }
+  };
+  if (nvis > 12000) {                         // very many: a dot each, written as pixels
+    if (!dots || dots.width !== cw || dots.height !== ch) { dots = document.createElement('canvas'); dots.width = cw; dots.height = ch; dotImg = dots.getContext('2d').createImageData(cw, ch); }
+    const dense = nvis / (4 * w * h), alpha = dense > 0.2 ? 115 : dense > 0.04 ? 175 : 255;    // where the dots would hide the tissue they are let through
+    const px = new Uint32Array(dotImg.data.buffer), cols = T.classes.map((q) => ((alpha << 24) | (q.rgb[2] << 16) | (q.rgb[1] << 8) | q.rgb[0]) >>> 0);
+    const side = Math.max(1, Math.round(dpr * (ka > 0.03 ? 1 : 0.5)));                           // of a dot, in pixels of the screen
+    px.fill(0);
+    each((x, y, c) => {
+      const X = (x * dpr) | 0, Y = (y * dpr) | 0;
+      if (X < 0 || Y < 0 || X >= cw - side || Y >= ch - side) return;
+      const v = cols[c - 1];
+      for (let j = 0, q = Y * cw + X; j < side; j++, q += cw) for (let i = 0; i < side; i++) px[q + i] = v;
+    });
+    dots.getContext('2d').putImageData(dotImg, 0, 0);
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.drawImage(dots, 0, 0);
+  } else {
+    const rad = Math.max(1.6, Math.min(4.5, 5 * ka));
+    T.classes.forEach((cl, ci) => {
+      ctx.beginPath();
+      each((x, y, c) => { if (c !== ci + 1 || x < -rad || y < -rad || x > w + rad || y > h + rad) return; ctx.moveTo(x + rad, y); ctx.arc(x, y, rad, 0, 2 * Math.PI); });
+      ctx.fillStyle = `rgb(${cl.rgb})`; ctx.fill();
+      if (rad > 2.4) { ctx.strokeStyle = 'rgba(0, 0, 0, .65)'; ctx.lineWidth = 1; ctx.stroke(); }
+    });
+  }
+}
+function fit() {
+  if (!S.src) return;
+  const box = $('stage').getBoundingClientRect(), bw = S.src.W, bh = S.src.H;
+  view.k = S.fitK = Math.min(box.width / bw, box.height / bh) * 0.97;
+  view.x = (box.width - bw * view.k) / 2; view.y = (box.height - bh * view.k) / 2;
+  S.fitted = true;
+  draw();
+}
+function zoomAt(px, py, f) {
+  const k = Math.max(S.fitK * 0.5, Math.min(Math.max(24, S.fitK), view.k * f));
+  f = k / view.k;
+  view.x = px - (px - view.x) * f; view.y = py - (py - view.y) * f; view.k = k;
+  S.fitted = false;
+  draw();
+}
+const centre = () => { const b = $('stage').getBoundingClientRect(); return [b.width / 2, b.height / 2]; };
+canvas.addEventListener('wheel', (e) => { e.preventDefault(); zoomAt(e.offsetX, e.offsetY, Math.exp(-e.deltaY * (e.ctrlKey ? 0.01 : 0.0016))); }, { passive: false });
+canvas.addEventListener('dblclick', (e) => zoomAt(e.offsetX, e.offsetY, 2));
+const ptrs = new Map();
+canvas.addEventListener('pointerdown', (e) => { canvas.setPointerCapture(e.pointerId); ptrs.set(e.pointerId, [e.offsetX, e.offsetY]); });
+canvas.addEventListener('pointermove', (e) => {
+  const p = ptrs.get(e.pointerId);
+  if (!p) return;
+  const q = [e.offsetX, e.offsetY];
+  if (ptrs.size === 1) { view.x += q[0] - p[0]; view.y += q[1] - p[1]; S.fitted = false; draw(); }
+  else if (ptrs.size === 2) {
+    const o = [...ptrs].find(([id]) => id !== e.pointerId)[1];
+    const d0 = Math.hypot(p[0] - o[0], p[1] - o[1]), d1 = Math.hypot(q[0] - o[0], q[1] - o[1]);
+    if (d0 > 0) zoomAt((q[0] + o[0]) / 2, (q[1] + o[1]) / 2, d1 / d0);
+  }
+  ptrs.set(e.pointerId, q);
+});
+for (const t of ['pointerup', 'pointercancel']) canvas.addEventListener(t, (e) => ptrs.delete(e.pointerId));
+new ResizeObserver(() => (S.fitted ? fit() : draw())).observe($('stage'));
+$('zin').onclick = () => zoomAt(...centre(), 1.6);
+$('zout').onclick = () => zoomAt(...centre(), 1 / 1.6);
+$('zfit').onclick = fit;
+
+// ---- controls
+function press(group, on) { for (const b of group.children) b.setAttribute('aria-pressed', String(on(b))); }
+function refresh() {
+  const modes = TASKS[S.task].modes;
+  if (!modes[S.mode]) S.mode = Object.keys(modes)[0];
+  $('modes').replaceChildren(...Object.entries(modes).map(([mode, name]) => {
+    const b = document.createElement('button');
+    b.textContent = name; b.dataset.m = mode;
+    b.onclick = () => { S.mode = mode; refresh(); draw(); };
+    return b;
+  }));
+  press($('tasks'), (b) => b.dataset.t === S.task);
+  press($('modes'), (b) => b.dataset.m === S.mode);
+  for (const g of document.querySelectorAll('[data-mag]')) press(g, (b) => +b.dataset.m === S.mag);
+  $('title').textContent = TASKS[S.task].title;
+  $('start').hidden = !!S.src; $('result').hidden = !S.src; $('another').hidden = !S.src;
+  $('example').hidden = !TASKS[S.task].example;
+}
+for (const [t, T] of Object.entries(TASKS)) {
+  const b = document.createElement('button');
+  b.textContent = T.tab; b.dataset.t = t;
+  b.onclick = () => { S.chosen = true; if (S.task !== t) { S.task = t; refresh(); if (S.src) analyse(); } };
+  $('tasks').append(b);
+}
+for (const b of document.querySelectorAll('[data-mag] button')) b.onclick = () => { if (S.mag !== +b.dataset.m) { S.mag = +b.dataset.m; refresh(); if (S.src) analyse(); } };
+
+async function open(blob, name) {
+  let src;
+  try {
+    const magic = new Uint8Array(await blob.slice(0, 4).arrayBuffer()), tiff = (magic[0] === 0x49 && magic[1] === 0x49 && magic[3] === 0) || (magic[0] === 0x4d && magic[1] === 0x4d && magic[2] === 0);
+    if (tiff) src = await openSlide(blob).catch((e) => { if (e.plain) return openImage(blob); throw e; });
+    else src = await openImage(blob);
+  } catch (e) {
+    alert(e && e.message && /slide|TIFF/.test(e.message) ? e.message : 'This file could not be read. Use a PNG or JPEG, or a slide stored as JPEG (SVS, TIFF).');
+    return;
+  }
+  S.src = src; S.name = name || ''; S.res = null;
+  if (src.mpp) S.mag = src.mpp > 0.37 ? 20 : 40;             // a slide says how it was scanned
+  const known = SLIDES.find((q) => (name || '').startsWith(q.file));
+  if (known && !S.chosen) S.task = known.task;               // one of the public slides, and nothing else was asked for
+  $('big').textContent = ''; $('unit').textContent = ''; $('sub').textContent = '';
+  refresh();
+  fit();
+  analyse();
+}
+$('pick').onclick = $('another').onclick = () => $('file').click();
+$('file').onchange = (e) => { const f = e.target.files[0]; e.target.value = ''; if (f) open(f, f.name); };
+let drags = 0;
+addEventListener('dragenter', (e) => { e.preventDefault(); drags++; document.body.classList.add('drag'); });
+addEventListener('dragleave', () => { if (--drags <= 0) { drags = 0; document.body.classList.remove('drag'); } });
+addEventListener('dragover', (e) => e.preventDefault());
+addEventListener('drop', (e) => {
+  e.preventDefault(); drags = 0; document.body.classList.remove('drag');
+  const f = [...e.dataTransfer.files].find((x) => x.type.startsWith('image/') || /\.(svs|tiff?)$/i.test(x.name)) || e.dataTransfer.files[0];
+  if (f) open(f, f.name);
+});
+addEventListener('paste', (e) => { const f = [...e.clipboardData.files].find((x) => x.type.startsWith('image/')); if (f) open(f, 'pasted image'); });
+
+$('example').onclick = async (e) => {
+  e.preventDefault();
+  try {
+    const x = await file(TASKS[S.task].example);
+    await open(new Blob([bytesOf(x.data)], { type: x.type }), x.name);
+  } catch (err) { alert('The example image could not be loaded.'); }
+};
+async function load(url) {
+  try {
+    const r = await fetch(url);
+    if (!r.ok) throw new Error(url);
+    await open(await r.blob(), url.split('/').pop());
+  } catch (e) { alert('The image could not be loaded.'); }
+}
+
+// the cards of the public slides
+if (SLIDES.length) {
+  $('slides').hidden = false;
+  $('cards').replaceChildren(...SLIDES.map((q) => {
+    const a = document.createElement('a');
+    a.className = 'card'; a.href = q.url; a.rel = 'noopener'; a.title = 'Download ' + q.file + '.svs';
+    const img = document.createElement('img');
+    img.src = q.thumb; img.alt = ''; img.loading = 'lazy';
+    const t = document.createElement('b'), d = document.createElement('span'), tag = document.createElement('i');
+    t.textContent = q.title; d.textContent = q.about; tag.textContent = TASKS[q.task].tab;
+    a.append(img, tag, t, d);
+    return a;
+  }));
+}
+
+refresh();
+if (!navigator.gpu) {
+  $('nogpu').hidden = false;
+  $('nogpu').textContent = 'This browser has no WebGPU, which the analysis needs. Use a current Chrome, Edge or Safari.';
+}
+if (Q.get('img')) load(Q.get('img'));
+S.dab = { calibrate: dabCalibrate, positive: dabPositive, blue: dabBlue, e: dabE, d: dabD };
+// For scripts (checks, screenshots): S.res.done, S.res.counts, S.res.n, S.res.x, S.res.y, S.res.c; IHC: S.res.strength,
+// S.res.threshold, S.res.cal, S.res.glass, S.res.od (six numbers per nucleus), S.dab (the functions of the rule). S.look(x, y, k) puts the image point (x, y) in the middle at k screen px per
+// image px (no k: the whole image), S.show(mode) chooses what is drawn, S.drawn() says whether the view is complete,
+// S.view is the view (screen px = image px * k + (x, y)). S.fill(v) draws the masks with another MASK_FILL.
+S.look = (x, y, k) => {
+  if (!k) return fit();
+  const b = $('stage').getBoundingClientRect();
+  view.k = k; view.x = b.width / 2 - x * k; view.y = b.height / 2 - y * k; S.fitted = false;
+  draw();
+};
+S.show = (mode) => { S.mode = mode; refresh(); draw(); };
+S.drawn = () => !queued && !(S.src && S.src.missing);
+S.fill = (v) => { maskFill = Math.min(1, Math.max(0, v)); if (S.res) S.res.tiles.clear(); draw(); };
+S.view = view;
+window.__TCV__ = S;
+</script>
+</html>
